@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  fetchRecognitionState,
   mapBackendSignToSignItem,
+  type BackendStateResponse,
 } from '../services/signService';
 import type { LanguageMode, SignItem, ThemeMode, TranscriptEntry } from '../types';
 import { AppContext } from './useApp';
 
-const POLL_INTERVAL_MS = 300;
+function createSessionId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function formatCurrentTime(): string {
   return new Date().toLocaleTimeString([], {
@@ -26,6 +31,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [autoSpeak, setAutoSpeak] = useState(false);
   const [pendingWord, setPendingWord] = useState<string | null>(null);
   const [recognitionError, setRecognitionError] = useState<string | null>(null);
+  const [sessionId] = useState<string>(createSessionId);
 
   const syncedWordsRef = useRef<string[]>([]);
 
@@ -38,102 +44,65 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
-  useEffect(() => {
-    if (!isCameraActive) {
+  const applyRecognitionState = useCallback((state: BackendStateResponse) => {
+    setRecognitionError(null);
+    setPendingWord(state.pending_word);
+
+    if (state.current_sign && state.current_sign !== 'NO_SIGN') {
+      const mapped = mapBackendSignToSignItem(
+        state.current_sign,
+        state.confidence,
+      );
+      setDetectedSign((prev) => {
+        if (
+          prev &&
+          prev.id === mapped.id &&
+          prev.confidence === mapped.confidence
+        ) {
+          return prev;
+        }
+        return mapped;
+      });
+    } else {
+      setDetectedSign((prev) => (prev === null ? prev : null));
+    }
+
+    const nextWords = state.sentence_words;
+    const prevWords = syncedWordsRef.current;
+
+    if (nextWords.length === 0) {
+      if (prevWords.length > 0) {
+        syncedWordsRef.current = [];
+      }
       return;
     }
 
-    let cancelled = false;
-    let inFlight = false;
+    const prefixMatches =
+      nextWords.length >= prevWords.length &&
+      prevWords.every((word, index) => word === nextWords[index]);
 
-    const pollState = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
+    if (prefixMatches && nextWords.length > prevWords.length) {
+      const addedWords = nextWords.slice(prevWords.length);
+      const timestamp = formatCurrentTime();
+      const newEntries: TranscriptEntry[] = addedWords
+        .map((rawWord, offset) => {
+          const item = mapBackendSignToSignItem(rawWord, state.confidence);
+          return {
+            id: `tr-api-${prevWords.length + offset}-${Date.now()}`,
+            english: item.english,
+            hindi: item.hindi,
+            confidence: item.confidence,
+            timestamp,
+          };
+        })
+        .reverse();
 
-      try {
-        const state = await fetchRecognitionState();
-        if (cancelled) return;
-
-        setRecognitionError(null);
-        setPendingWord(state.pending_word);
-
-        if (state.current_sign && state.current_sign !== 'NO_SIGN') {
-          const mapped = mapBackendSignToSignItem(
-            state.current_sign,
-            state.confidence,
-          );
-          setDetectedSign((prev) => {
-            if (
-              prev &&
-              prev.id === mapped.id &&
-              prev.confidence === mapped.confidence
-            ) {
-              return prev;
-            }
-            return mapped;
-          });
-        } else {
-          setDetectedSign((prev) => (prev === null ? prev : null));
-        }
-
-        const nextWords = state.sentence_words;
-        const prevWords = syncedWordsRef.current;
-
-        if (nextWords.length === 0) {
-          if (prevWords.length > 0) {
-            syncedWordsRef.current = [];
-          }
-        } else {
-          const prefixMatches =
-            nextWords.length >= prevWords.length &&
-            prevWords.every((word, index) => word === nextWords[index]);
-
-          if (prefixMatches && nextWords.length > prevWords.length) {
-            const addedWords = nextWords.slice(prevWords.length);
-            const timestamp = formatCurrentTime();
-            const newEntries: TranscriptEntry[] = addedWords
-              .map((rawWord, offset) => {
-                const item = mapBackendSignToSignItem(rawWord, state.confidence);
-                return {
-                  id: `tr-api-${prevWords.length + offset}-${Date.now()}`,
-                  english: item.english,
-                  hindi: item.hindi,
-                  confidence: item.confidence,
-                  timestamp,
-                };
-              })
-              .reverse();
-
-            setTranscript((prev) => [...newEntries, ...prev].slice(0, 20));
-            syncedWordsRef.current = [...nextWords];
-          } else if (!prefixMatches) {
-            syncedWordsRef.current = [...nextWords];
-          }
-        }
-      } catch (err) {
-        if (cancelled) return;
-        setDetectedSign(null);
-        setPendingWord(null);
-        setRecognitionError(
-          err instanceof Error
-            ? `Backend disconnected: ${err.message}`
-            : 'Unable to reach the sign recognition backend.',
-        );
-      } finally {
-        inFlight = false;
-      }
-    };
-
-    void pollState();
-    const intervalId = window.setInterval(() => {
-      void pollState();
-    }, POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
-  }, [isCameraActive]);
+      setTranscript((prev) => [...newEntries, ...prev].slice(0, 20));
+      syncedWordsRef.current = [...nextWords];
+    } else if (!prefixMatches) {
+      syncedWordsRef.current = [...nextWords];
+    }
+  }, []);
 
   const handleSetCameraActive = useCallback((active: boolean) => {
     setIsCameraActiveState(active);
@@ -206,6 +175,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setAutoSpeak,
         pendingWord,
         recognitionError,
+        setRecognitionError,
+        sessionId,
+        applyRecognitionState,
       }}
     >
       {children}

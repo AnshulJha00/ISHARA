@@ -1,12 +1,21 @@
 import { MOCK_SIGNS } from '../data/mockSigns';
 import type { SignItem } from '../types';
 
+const API_BASE_URL = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ''
+).replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path}`;
+}
+
 export interface BackendHealthResponse {
   status: string;
   service: string;
   model_loaded: boolean;
   num_classes: number;
   camera_active: boolean;
+  active_sessions?: number;
   supported_languages: string[];
 }
 
@@ -45,11 +54,20 @@ export class SignApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  init?: RequestInit,
+  sessionId?: string,
+): Promise<T> {
+  const sessionHeaders: Record<string, string> = sessionId
+    ? { 'X-Session-Id': sessionId }
+    : {};
+
   const response = await fetch(url, {
     ...init,
     headers: {
       Accept: 'application/json',
+      ...sessionHeaders,
       ...(init?.headers ?? {}),
     },
   });
@@ -78,36 +96,78 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export function fetchBackendHealth(): Promise<BackendHealthResponse> {
-  return requestJson<BackendHealthResponse>('/api/health');
+export function fetchBackendHealth(
+  sessionId?: string,
+): Promise<BackendHealthResponse> {
+  return requestJson<BackendHealthResponse>(
+    apiUrl('/api/health'),
+    undefined,
+    sessionId,
+  );
 }
 
-export function fetchRecognitionState(): Promise<BackendStateResponse> {
-  return requestJson<BackendStateResponse>('/api/state');
+export function fetchRecognitionState(
+  sessionId?: string,
+): Promise<BackendStateResponse> {
+  return requestJson<BackendStateResponse>(
+    apiUrl('/api/state'),
+    undefined,
+    sessionId,
+  );
 }
 
-export function startCamera(): Promise<CameraControlResponse> {
-  return requestJson<CameraControlResponse>('/api/start_camera', {
-    method: 'POST',
-  });
+export function startCamera(
+  sessionId?: string,
+): Promise<CameraControlResponse> {
+  return requestJson<CameraControlResponse>(
+    apiUrl('/api/start_camera'),
+    { method: 'POST' },
+    sessionId,
+  );
 }
 
-export function stopCamera(): Promise<CameraControlResponse> {
-  return requestJson<CameraControlResponse>('/api/stop_camera', {
-    method: 'POST',
-  });
+export function stopCamera(sessionId?: string): Promise<CameraControlResponse> {
+  return requestJson<CameraControlResponse>(
+    apiUrl('/api/stop_camera'),
+    { method: 'POST' },
+    sessionId,
+  );
 }
 
-export function confirmWord(): Promise<ActionStatusResponse> {
-  return requestJson<ActionStatusResponse>('/api/confirm_word', {
-    method: 'POST',
-  });
+export function predictFrame(
+  frameBlob: Blob,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<BackendStateResponse> {
+  const formData = new FormData();
+  formData.append('frame', frameBlob, 'frame.jpg');
+  formData.append('session_id', sessionId);
+
+  return requestJson<BackendStateResponse>(
+    apiUrl('/api/predict_frame'),
+    {
+      method: 'POST',
+      body: formData,
+      signal,
+    },
+    sessionId,
+  );
 }
 
-export function skipWord(): Promise<ActionStatusResponse> {
-  return requestJson<ActionStatusResponse>('/api/skip_word', {
-    method: 'POST',
-  });
+export function confirmWord(sessionId?: string): Promise<ActionStatusResponse> {
+  return requestJson<ActionStatusResponse>(
+    apiUrl('/api/confirm_word'),
+    { method: 'POST' },
+    sessionId,
+  );
+}
+
+export function skipWord(sessionId?: string): Promise<ActionStatusResponse> {
+  return requestJson<ActionStatusResponse>(
+    apiUrl('/api/skip_word'),
+    { method: 'POST' },
+    sessionId,
+  );
 }
 
 /**

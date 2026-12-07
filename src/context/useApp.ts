@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { BackendStateResponse } from '../services/signService';
 import type { LanguageMode, SignItem, ThemeMode, TranscriptEntry } from '../types';
 
 export interface AppContextValue {
@@ -23,6 +24,9 @@ export interface AppContextValue {
   setAutoSpeak: (enabled: boolean) => void;
   pendingWord: string | null;
   recognitionError: string | null;
+  setRecognitionError: (error: string | null) => void;
+  sessionId: string;
+  applyRecognitionState: (state: BackendStateResponse) => void;
 }
 
 export const AppContext = createContext<AppContextValue | undefined>(undefined);

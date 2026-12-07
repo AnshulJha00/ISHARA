@@ -1,15 +1,17 @@
+import base64
 import os
 import tempfile
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass, field
 
 import cv2
 import mediapipe as mp
 import numpy as np
 import tensorflow as tf
 from deep_translator import GoogleTranslator
-from flask import Flask, Response, after_this_request, jsonify, request, send_file
+from flask import Flask, after_this_request, jsonify, request, send_file
 from flask_cors import CORS
 from gtts import gTTS
 
@@ -18,7 +20,14 @@ MODEL_PATH = os.path.join(BASE_DIR, "isl_lstm_model.keras")
 LABELS_PATH = os.path.join(BASE_DIR, "labels.npy")
 
 app = Flask(__name__)
-CORS(app)
+
+allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+allowed_origins = (
+    "*"
+    if allowed_origins_env == "*"
+    else [o.strip() for o in allowed_origins_env.split(",") if o.strip()]
+)
+CORS(app, resources={r"/api/*": {"origins": allowed_origins}})
 
 # =========================
 # SUPPORTED LANGUAGES
@@ -63,6 +72,7 @@ if not os.path.exists(LABELS_PATH):
 
 model = tf.keras.models.load_model(MODEL_PATH)
 labels = np.load(LABELS_PATH)
+model_lock = threading.Lock()
 
 # =========================
 # SETTINGS
@@ -72,39 +82,41 @@ HOLD_FRAMES = 3
 CONF_THRESHOLD = 0.40
 TARGET_FPS = 15
 SAMPLE_INTERVAL = 1.0 / TARGET_FPS
-
-sequence = deque(maxlen=20)
-prediction_history = deque(maxlen=4)
-prediction_queue = deque(maxlen=4)
-
-# =========================
-# GLOBAL STATE
-# =========================
-
-state_lock = threading.Lock()
-camera_lock = threading.Lock()
-
-cap = None
-camera_active = False
-sentence_words = []
-current_sign = None
-confidence = 0.0
-pending_word = None
-hold_counter = 0
-
-# =========================
-# MEDIAPIPE
-# =========================
+SESSION_TTL_SECONDS = 1800
+MAX_SESSIONS = 100
 
 mp_hands = mp.solutions.hands
 
-hands = mp_hands.Hands(
-    static_image_mode=False,
-    max_num_hands=2,
-    model_complexity=0,
-    min_detection_confidence=0.6,
-    min_tracking_confidence=0.6,
-)
+
+def _create_hands_detector():
+    return mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=2,
+        model_complexity=0,
+        min_detection_confidence=0.6,
+        min_tracking_confidence=0.6,
+    )
+
+
+@dataclass
+class SessionState:
+    session_id: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    hands: object = field(default_factory=_create_hands_detector)
+    camera_active: bool = False
+    sequence: deque = field(default_factory=lambda: deque(maxlen=20))
+    prediction_history: deque = field(default_factory=lambda: deque(maxlen=4))
+    prediction_queue: deque = field(default_factory=lambda: deque(maxlen=4))
+    sentence_words: list = field(default_factory=list)
+    current_sign: str | None = None
+    confidence: float = 0.0
+    pending_word: str | None = None
+    hold_counter: int = 0
+    last_seen: float = field(default_factory=time.monotonic)
+
+
+sessions_lock = threading.Lock()
+sessions: dict[str, SessionState] = {}
 
 # =========================
 # LANDMARK EXTRACTION
@@ -147,133 +159,166 @@ def extract_landmarks(results):
 
 
 # =========================
-# CAMERA & STATE HELPERS
+# SESSION & STATE HELPERS
 # =========================
 
 
-def reset_recognition_buffers():
-    global current_sign, confidence, pending_word, hold_counter
-    sequence.clear()
-    prediction_history.clear()
-    prediction_queue.clear()
-    current_sign = None
-    confidence = 0.0
-    pending_word = None
-    hold_counter = 0
+def _resolve_session_id() -> str:
+    header_id = request.headers.get("X-Session-Id", "").strip()
+    if header_id:
+        return header_id[:128]
+
+    query_id = request.args.get("session_id", "").strip()
+    if query_id:
+        return query_id[:128]
+
+    form_id = request.form.get("session_id", "").strip()
+    if form_id:
+        return form_id[:128]
+
+    if request.is_json:
+        payload = request.get_json(silent=True) or {}
+        json_id = str(payload.get("session_id", "")).strip()
+        if json_id:
+            return json_id[:128]
+
+    return "default"
 
 
-def open_camera():
-    global cap, camera_active
-    with camera_lock:
-        if cap is not None and cap.isOpened():
-            camera_active = True
-            return True
-
-        new_cap = cv2.VideoCapture(0)
-        if not new_cap or not new_cap.isOpened():
-            if new_cap is not None:
-                new_cap.release()
-            cap = None
-            camera_active = False
-            return False
-
-        new_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        cap = new_cap
-        camera_active = True
-        return True
-
-
-def release_camera():
-    global cap, camera_active
-    with camera_lock:
-        camera_active = False
-        if cap is not None:
-            try:
-                cap.release()
-            except Exception:
-                pass
-            finally:
-                cap = None
-
-    with state_lock:
-        reset_recognition_buffers()
-
-
-# =========================
-# VIDEO STREAM
-# =========================
-
-
-def generate_frames():
-    global current_sign, confidence, pending_word, hold_counter
-
-    if not open_camera():
-        return
-
-    last_sample_time = 0.0
-
+def _close_session_resources(session: SessionState) -> None:
     try:
-        while True:
-            with camera_lock:
-                if not camera_active or cap is None or not cap.isOpened():
-                    break
-                success, frame = cap.read()
+        if session.hands is not None:
+            session.hands.close()
+    except Exception:
+        pass
 
-            if not success or frame is None:
-                break
 
-            frame = cv2.flip(frame, 1)
-            now = time.monotonic()
+def _cleanup_expired_sessions(now: float) -> None:
+    expired_ids = [
+        sid
+        for sid, sess in sessions.items()
+        if now - sess.last_seen > SESSION_TTL_SECONDS
+    ]
+    for sid in expired_ids:
+        removed = sessions.pop(sid, None)
+        if removed is not None:
+            _close_session_resources(removed)
 
-            if now - last_sample_time >= SAMPLE_INTERVAL:
-                last_sample_time = now
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                results = hands.process(rgb)
-                landmarks = extract_landmarks(results)
+    while len(sessions) > MAX_SESSIONS:
+        oldest_sid = min(sessions, key=lambda sid: sessions[sid].last_seen)
+        removed = sessions.pop(oldest_sid, None)
+        if removed is not None:
+            _close_session_resources(removed)
 
-                with state_lock:
-                    sequence.append(landmarks)
 
-                    if len(sequence) == 20:
-                        input_data = np.expand_dims(sequence, axis=0)
-                        prediction = model.predict(input_data, verbose=0)[0]
+def get_session(session_id: str | None = None) -> SessionState:
+    sid = session_id or _resolve_session_id()
+    now = time.monotonic()
 
-                        prediction_history.append(prediction)
-                        avg_pred = np.mean(prediction_history, axis=0)
+    with sessions_lock:
+        _cleanup_expired_sessions(now)
+        session = sessions.get(sid)
+        if session is None:
+            session = SessionState(session_id=sid, last_seen=now)
+            sessions[sid] = session
+        else:
+            session.last_seen = now
+        return session
 
-                        idx = int(np.argmax(avg_pred))
-                        conf = float(avg_pred[idx])
-                        label = str(labels[idx])
 
-                        prediction_queue.append(label)
+def reset_recognition_buffers(session: SessionState) -> None:
+    session.sequence.clear()
+    session.prediction_history.clear()
+    session.prediction_queue.clear()
+    session.current_sign = None
+    session.confidence = 0.0
+    session.pending_word = None
+    session.hold_counter = 0
 
-                        if len(prediction_queue) == prediction_queue.maxlen:
-                            label = max(set(prediction_queue), key=prediction_queue.count)
 
-                        if conf > CONF_THRESHOLD and label != "NO_SIGN":
-                            current_sign = label
-                            confidence = round(conf * 100, 2)
-                            hold_counter += 1
+def serialize_session_state(session: SessionState) -> dict:
+    return {
+        "camera_active": session.camera_active,
+        "current_sign": session.current_sign,
+        "confidence": session.confidence,
+        "pending_word": session.pending_word,
+        "sentence_words": list(session.sentence_words),
+        "sentence": " ".join(session.sentence_words),
+    }
 
-                            if hold_counter >= HOLD_FRAMES:
-                                pending_word = label
-                        else:
-                            hold_counter = max(0, hold_counter - 1)
-                            if hold_counter == 0:
-                                current_sign = None
-                                confidence = 0.0
 
-            ret, buffer = cv2.imencode(".jpg", frame)
-            if not ret:
-                continue
+def _decode_request_frame():
+    uploaded = request.files.get("frame")
+    if uploaded is not None:
+        raw_bytes = uploaded.read()
+    elif request.is_json:
+        payload = request.get_json(silent=True) or {}
+        encoded = str(payload.get("frame") or payload.get("image") or "").strip()
+        if not encoded:
+            return None
+        if "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(encoded)
+        except Exception:
+            return None
+    else:
+        return None
 
-            frame_bytes = buffer.tobytes()
-            yield (
-                b"--frame\r\n"
-                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
-            )
-    finally:
-        release_camera()
+    if not raw_bytes:
+        return None
+
+    np_bytes = np.frombuffer(raw_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(np_bytes, cv2.IMREAD_COLOR)
+    return frame
+
+
+def _process_frame_for_session(session: SessionState, frame) -> dict:
+    frame = cv2.flip(frame, 1)
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+    with session.lock:
+        session.camera_active = True
+        session.last_seen = time.monotonic()
+
+        results = session.hands.process(rgb)
+        landmarks = extract_landmarks(results)
+        session.sequence.append(landmarks)
+
+        if len(session.sequence) == 20:
+            input_data = np.expand_dims(session.sequence, axis=0)
+            with model_lock:
+                prediction = model.predict(input_data, verbose=0)[0]
+
+            session.prediction_history.append(prediction)
+            avg_pred = np.mean(session.prediction_history, axis=0)
+
+            idx = int(np.argmax(avg_pred))
+            conf = float(avg_pred[idx])
+            label = str(labels[idx])
+
+            session.prediction_queue.append(label)
+
+            if len(session.prediction_queue) == session.prediction_queue.maxlen:
+                label = max(
+                    set(session.prediction_queue),
+                    key=session.prediction_queue.count,
+                )
+
+            if conf > CONF_THRESHOLD and label != "NO_SIGN":
+                session.current_sign = label
+                session.confidence = round(conf * 100, 2)
+                session.hold_counter += 1
+
+                if session.hold_counter >= HOLD_FRAMES:
+                    session.pending_word = label
+            else:
+                session.hold_counter = max(0, session.hold_counter - 1)
+                if session.hold_counter == 0:
+                    session.current_sign = None
+                    session.confidence = 0.0
+
+        return serialize_session_state(session)
 
 
 # =========================
@@ -283,75 +328,78 @@ def generate_frames():
 
 @app.route("/api/health", methods=["GET"])
 def health():
+    session_id = request.headers.get("X-Session-Id") or request.args.get("session_id")
+    with sessions_lock:
+        active_sessions = len(sessions)
+        session = sessions.get(session_id) if session_id else None
+        is_cam_active = session.camera_active if session else False
+
     return jsonify(
         {
             "status": "ok",
             "service": "ishara-backend",
             "model_loaded": model is not None,
             "num_classes": int(len(labels)),
-            "camera_active": camera_active,
+            "camera_active": is_cam_active,
+            "active_sessions": active_sessions,
             "supported_languages": LANGUAGES,
         }
     )
 
 
-@app.route("/video_feed", methods=["GET"])
-def video_feed():
-    if not open_camera():
-        return jsonify({"error": "Webcam could not be opened."}), 503
-
-    return Response(
-        generate_frames(),
-        mimetype="multipart/x-mixed-replace; boundary=frame",
-    )
-
-
 @app.route("/api/state", methods=["GET"])
 def get_state():
-    with state_lock:
-        return jsonify(
-            {
-                "camera_active": camera_active,
-                "current_sign": current_sign,
-                "confidence": confidence,
-                "pending_word": pending_word,
-                "sentence_words": list(sentence_words),
-                "sentence": " ".join(sentence_words),
-            }
-        )
+    session = get_session()
+    with session.lock:
+        return jsonify(serialize_session_state(session))
+
+
+@app.route("/api/predict_frame", methods=["POST"])
+def predict_frame():
+    frame = _decode_request_frame()
+    if frame is None:
+        return jsonify({"error": "Valid image frame is required."}), 400
+
+    session = get_session()
+    state = _process_frame_for_session(session, frame)
+    return jsonify(state)
 
 
 @app.route("/api/start_camera", methods=["POST"])
 def start_camera():
-    with state_lock:
-        reset_recognition_buffers()
-
-    if not open_camera():
-        return jsonify({"status": "error", "error": "Unable to access webcam."}), 503
+    session = get_session()
+    with session.lock:
+        reset_recognition_buffers(session)
+        session.camera_active = True
 
     return jsonify({"status": "started", "camera_active": True})
 
 
 @app.route("/api/stop_camera", methods=["POST"])
 def stop_camera():
-    release_camera()
+    session = get_session()
+    with session.lock:
+        session.camera_active = False
+        reset_recognition_buffers(session)
+
     return jsonify({"status": "stopped", "camera_active": False})
 
 
 @app.route("/api/confirm_word", methods=["POST"])
 def confirm_word():
-    global pending_word
-    with state_lock:
-        if pending_word:
-            sentence_words.append(pending_word)
-        pending_word = None
+    session = get_session()
+    with session.lock:
+        if session.pending_word:
+            session.sentence_words.append(session.pending_word)
+        session.pending_word = None
     return jsonify({"status": "ok"})
 
 
 @app.route("/api/clear_sentence", methods=["POST"])
 def clear_sentence():
-    with state_lock:
-        sentence_words.clear()
+    session = get_session()
+    with session.lock:
+        session.sentence_words.clear()
     return jsonify({"status": "cleared"})
 
 
@@ -363,25 +411,27 @@ def add_custom_text():
     if not text:
         return jsonify({"error": "Field 'text' is required."}), 400
 
-    with state_lock:
-        sentence_words.append(text)
+    session = get_session()
+    with session.lock:
+        session.sentence_words.append(text)
 
     return jsonify({"status": "ok"})
 
 
 @app.route("/api/remove_last_word", methods=["POST"])
 def remove_last_word():
-    with state_lock:
-        if sentence_words:
-            sentence_words.pop()
+    session = get_session()
+    with session.lock:
+        if session.sentence_words:
+            session.sentence_words.pop()
     return jsonify({"status": "removed"})
 
 
 @app.route("/api/skip_word", methods=["POST"])
 def skip_word():
-    global pending_word
-    with state_lock:
-        pending_word = None
+    session = get_session()
+    with session.lock:
+        session.pending_word = None
     return jsonify({"status": "skipped"})
 
 
@@ -492,5 +542,7 @@ def internal_error(_err):
 
 
 if __name__ == "__main__":
+    host = os.environ.get("HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "5000"))
-    app.run(host="127.0.0.1", port=port, debug=True, use_reloader=False)
+    debug = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
+    app.run(host=host, port=port, debug=debug, use_reloader=False)
